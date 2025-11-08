@@ -12,26 +12,34 @@ class TFLiteService {
   bool _isLoading = false;
   bool get isLoaded => _interpreter != null && _labels.isNotEmpty;
 
-  Future<void> loadModel({String modelAsset = 'assets/best.tflite', String labelsAsset = 'assets/labels.txt'}) async {
+  /// Load a model from asset. By default this will enable NNAPI on Android
+  /// which can sometimes fail when multiple interpreters try to use the same
+  /// delegate. Use [useNnApi] = false to disable NNAPI for this load.
+  Future<void> loadModel({
+    String modelAsset = 'assets/best.tflite',
+    String labelsAsset = 'assets/labels.txt',
+    bool useNnApi = true,
+    int threads = 2,
+  }) async {
     if (_isLoading) return;
     _isLoading = true;
     try {
-      _interpreter = await Interpreter.fromAsset(modelAsset, options: _createInterpreterOptions());
+      _interpreter = await Interpreter.fromAsset(modelAsset, options: _createInterpreterOptions(useNnApi: useNnApi, threads: threads));
       final String rawLabels = await rootBundle.loadString(labelsAsset);
       _labels = rawLabels.split('\n').where((e) => e.trim().isNotEmpty).toList(growable: false);
     } catch (e) {
-      debugPrint('TFLite load error: $e');
+      debugPrint('TFLite load error (asset=$modelAsset useNnApi=$useNnApi): $e');
       rethrow;
     } finally {
       _isLoading = false;
     }
   }
 
-  InterpreterOptions _createInterpreterOptions() {
+  InterpreterOptions _createInterpreterOptions({bool useNnApi = true, int threads = 2}) {
     final options = InterpreterOptions();
-    // Try to enable XNNPACK and GPU if possible
-    options.threads = 2;
-    options.useNnApiForAndroid = true;
+    // Configure threads and NNAPI usage
+    options.threads = threads;
+    options.useNnApiForAndroid = useNnApi;
     return options;
   }
 
@@ -103,7 +111,6 @@ class TFLiteService {
         inputBuffer = nested;
       }
 
-      debugPrint('TFLite input tensor shape: $inShape target=${targetW}x${targetH} type=$inputTypeName preparedLen=${prepared.length}');
 
       // Prepare outputs map using interpreter output tensors
       final outputs = <int, Object>{};
@@ -112,7 +119,6 @@ class TFLiteService {
         final t = outTensors[i];
         final shape = t.shape;
         final String outTypeName = t.type.toString().toLowerCase();
-        debugPrint('TFLite output[$i] shape: $shape type: $outTypeName');
         if (outTypeName.contains('float')) {
           outputs[i] = _createNestedList(shape, 0.0);
         } else {
@@ -132,7 +138,7 @@ class TFLiteService {
       for (final entry in outputs.entries) {
         try {
           final flat = _flattenToDoubleList(entry.value);
-          debugPrint('Output[${entry.key}] flattened len=${flat.length} sample=${flat.take(8).toList()}');
+          // debugPrint('Output[${entry.key}] flattened len=${flat.length} sample=${flat.take(8).toList()}');
         } catch (e) {
           debugPrint('Failed to flatten output[${entry.key}]: $e');
         }
@@ -308,6 +314,23 @@ class TFLiteService {
       return [shape[1], shape[2]];
     }
     return null;
+  }
+
+  /// Return the model input width/height if available as [width, height].
+  List<int>? getInputSize() {
+    if (_interpreter == null) return null;
+    final inputs = _interpreter!.getInputTensors();
+    if (inputs.isEmpty) return null;
+    final shape = inputs[0].shape;
+    if (shape.length >= 4) {
+      return [shape[2], shape[1]]; // width, height
+    }
+    return null;
+  }
+
+  /// Public resize helper exposing the internal nearest-neighbour resize.
+  Uint8List resizeRgbTo(int srcW, int srcH, Uint8List srcRgb, int dstW, int dstH) {
+    return _resizeRgbNearest(srcRgb, srcW, srcH, dstW, dstH);
   }
 
   /// Public wrapper to resize an interleaved RGB `Uint8List` from [srcW,srcH]

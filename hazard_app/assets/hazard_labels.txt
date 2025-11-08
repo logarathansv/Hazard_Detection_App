@@ -1,0 +1,3 @@
+pothole
+cracks
+open_manhole

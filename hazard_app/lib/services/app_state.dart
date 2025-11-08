@@ -1,12 +1,14 @@
-import 'package:camera/camera.dart';
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import '../models/hazard.dart';
 import 'api_service.dart';
 import 'camera_service.dart';
+import 'inference_manager.dart';
 import 'location_service.dart';
 import 'sensor_service.dart';
-import 'tflite_service.dart';
+// tflite_service is used through InferenceManager; avoid direct import here
 
 class AppState extends ChangeNotifier {
   bool aiEnabled = true;
@@ -16,12 +18,28 @@ class AppState extends ChangeNotifier {
 
   // Services
   final CameraService cameraService = CameraService();
-  final TFLiteService tfliteService = TFLiteService();
   ApiService? apiService;
   final LocationService locationService = LocationService();
   final SensorService sensorService = SensorService();
+  String deviceId = 'device_${DateTime.now().millisecondsSinceEpoch}';
+  Timer? _pollTimer;
+  InferenceManager? inferenceManager;
+  // Stream to notify UI about new local detections so UI can show popups/toasts
+  final StreamController<Hazard> _detectionController = StreamController<Hazard>.broadcast();
+  Stream<Hazard> get detectionStream => _detectionController.stream;
+  bool _fetchingRemote = false;
+  DateTime? _sessionStart;
 
-  DateTime _lastInference = DateTime.fromMillisecondsSinceEpoch(0);
+  /// Number of hazards detected during the current session (since startMonitoring)
+  int get sessionHazardCount {
+    final start = _sessionStart ?? DateTime.fromMillisecondsSinceEpoch(0);
+    return hazardLog.where((h) => h.timestamp.isAfter(start) || h.timestamp.isAtSameMomentAs(start)).length;
+  }
+
+  // DateTime _lastInference unused (kept for compatibility)
+  // Sampling and buffering are handled by `InferenceManager` now.
+  final int sampleIntervalMs = 200; // sample every 200ms (~5 FPS)
+  final int bufferSeconds = 5; // keep 5s of pre-trigger frames (informational)
 
   void toggleAi() {
     aiEnabled = !aiEnabled;
@@ -39,8 +57,54 @@ class AppState extends ChangeNotifier {
   }
 
   void addHazard(Hazard h) {
+    // Insert immediately so UI lists update. We'll compute distance async
+    // (if missing) and notify the detection stream once we have distance info.
     hazardLog.insert(0, h);
     notifyListeners();
+
+    // If hazard already has distance info (e.g., from MQTT or caller), notify now.
+    if (h.distanceMeters != null) {
+      try {
+        _detectionController.add(h);
+      } catch (_) {}
+    } else {
+      // Fire-and-forget: compute distance asynchronously and update the stored hazard,
+      // then notify listeners and the detection stream with the enriched hazard.
+      Future(() async {
+        try {
+          final pos = await locationService.getPositionOrNull();
+          if (pos != null) {
+            final d = LocationService.distanceMeters(pos.latitude, pos.longitude, h.latitude, h.longitude);
+            final enriched = h.copyWith(distanceMeters: d);
+            // find the inserted hazard by matching timestamp/hazardType/coords
+            final idx = hazardLog.indexWhere((e) => e.timestamp == h.timestamp && e.hazardType == h.hazardType && e.latitude == h.latitude && e.longitude == h.longitude);
+            if (idx != -1) {
+              hazardLog[idx] = enriched;
+              notifyListeners();
+            }
+            try {
+              _detectionController.add(enriched);
+            } catch (_) {}
+          } else {
+            // no position available; still notify with original hazard
+            try {
+              _detectionController.add(h);
+            } catch (_) {}
+          }
+        } catch (e) {
+          // best-effort: notify with original hazard
+          try {
+            _detectionController.add(h);
+          } catch (_) {}
+        }
+      });
+    }
+
+    // fetch remote hazards once on new detection to refresh nearby data
+    if (apiService != null && !_fetchingRemote) {
+      _fetchingRemote = true;
+      fetchRemoteHazards().whenComplete(() => _fetchingRemote = false);
+    }
   }
 
   void clearHazards() {
@@ -56,13 +120,7 @@ class AppState extends ChangeNotifier {
       apiService = ApiService(baseUrl: apiBaseUrl);
     }
 
-    try {
-      await tfliteService.loadModel();
-      debugPrint('Model loaded: ${tfliteService.isLoaded}');
-    } catch (e) {
-      debugPrint('Model load failed: $e');
-    }
-
+    // Initialize camera (InferenceManager will start the image stream)
     try {
       await cameraService.initialize();
       debugPrint('Camera initialized: ${cameraService.isInitialized}');
@@ -70,58 +128,32 @@ class AppState extends ChangeNotifier {
       debugPrint('Camera init failed: $e');
     }
 
-    // Start sensor triggers (optional)
+    // mark session start so UI can show session-only counts
+    _sessionStart = DateTime.now();
+
+    // start inference manager (it will load both models)
+    inferenceManager = InferenceManager(
+      cameraService: cameraService,
+      sensorService: sensorService,
+      locationService: locationService,
+      apiService: apiService,
+      deviceId: deviceId,
+      onHazardReported: (h) => addHazard(h),
+    );
+    await inferenceManager!.start();
+
+    // Start sensor system (InferenceManager will subscribe to the G-stream)
     try {
       sensorService.start();
     } catch (e) {
       debugPrint('Sensor start error: $e');
     }
 
-    // Start processing frames
-    try {
-      await cameraService.startImageStream((CameraImage image) async {
-        if (!aiEnabled) return;
-        final now = DateTime.now();
-        if (now.difference(_lastInference).inMilliseconds < 500) return; // throttle
-        _lastInference = now;
+    // Do not poll continuously. Instead, remote hazards will be fetched on-demand
+    // when a local detection occurs (see addHazard).
 
-        try {
-          debugPrint('Processing frame ${image.width}x${image.height}');
-          final rgb = cameraService.yuv420toRgb(image);
-          final detections = await tfliteService.runOnImageBytes(
-            rgbBytes: rgb,
-            width: image.width,
-            height: image.height,
-            confidenceThreshold: confidenceThreshold,
-          );
-
-          debugPrint('Detections count: ${detections.length}');
-
-          final position = await locationService.getPositionOrNull();
-          for (final d in detections) {
-            final hazard = Hazard(
-              hazardType: d.label,
-              latitude: position?.latitude ?? 0.0,
-              longitude: position?.longitude ?? 0.0,
-              confidence: d.confidence,
-              severity: d.confidence >= 0.9 ? 'high' : (d.confidence >= 0.8 ? 'medium' : 'low'),
-              timestamp: DateTime.now(),
-            );
-            addHazard(hazard);
-            debugPrint('Hazard detected: ${hazard.hazardType} confidence=${hazard.confidence}');
-
-            if (apiService != null) {
-              final ok = await apiService!.postHazard(hazard);
-              debugPrint('Posted hazard to API (ok=$ok)');
-            }
-          }
-        } catch (e) {
-          debugPrint('Frame processing error: $e');
-        }
-      });
-    } catch (e) {
-      debugPrint('startImageStream failed: $e');
-    }
+    // compute buffer capacity (kept for backward compatibility but actual
+    // sampling/buffering is performed by InferenceManager)
   }
 
   Future<void> stopMonitoring() async {
@@ -141,5 +173,38 @@ class AppState extends ChangeNotifier {
     } catch (e) {
       debugPrint('sensor stop error: $e');
     }
+    try {
+      _pollTimer?.cancel();
+      _pollTimer = null;
+    } catch (_) {}
+
+    try {
+      await _detectionController.close();
+    } catch (_) {}
   }
+
+  /// Fetch hazards from backend and merge into local hazardLog (dedupe by simple key)
+  Future<void> fetchRemoteHazards() async {
+    if (apiService == null) return;
+    try {
+      final List<Hazard> rem = await apiService!.getHazards();
+      if (rem.isEmpty) return;
+      final Set<String> existingKeys = hazardLog.map((h) => '${h.hazardType}_${h.latitude.toStringAsFixed(5)}_${h.longitude.toStringAsFixed(5)}_${h.confidence.toStringAsFixed(3)}').toSet();
+      for (final h in rem.reversed) {
+        final key = '${h.hazardType}_${h.latitude.toStringAsFixed(5)}_${h.longitude.toStringAsFixed(5)}_${h.confidence.toStringAsFixed(3)}';
+        if (!existingKeys.contains(key)) {
+          hazardLog.insert(0, h);
+          existingKeys.add(key);
+        }
+      }
+      notifyListeners();
+    } catch (e) {
+      debugPrint('fetchRemoteHazards error: $e');
+    }
+  }
+
+  // Trigger handling is now done inside `InferenceManager` which has the
+  // buffered pre/post frames and sensor subscriptions. Left here for
+  // historical context but intentionally removed to avoid duplicate
+  // processing.
 }
