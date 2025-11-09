@@ -29,11 +29,18 @@ class AppState extends ChangeNotifier {
   Stream<Hazard> get detectionStream => _detectionController.stream;
   bool _fetchingRemote = false;
   DateTime? _sessionStart;
+  int _sessionCount = 0;
 
   /// Number of hazards detected during the current session (since startMonitoring)
   int get sessionHazardCount {
-    final start = _sessionStart ?? DateTime.fromMillisecondsSinceEpoch(0);
-    return hazardLog.where((h) => h.timestamp.isAfter(start) || h.timestamp.isAtSameMomentAs(start)).length;
+    // Prefer a tracked session counter for performance and to avoid timing
+    // issues with async enrichment. Fallback to computing from the hazardLog
+    // if session wasn't initialized.
+    if (_sessionStart == null) {
+      final start = DateTime.fromMillisecondsSinceEpoch(0);
+      return hazardLog.where((h) => h.timestamp.isAfter(start) || h.timestamp.isAtSameMomentAs(start)).length;
+    }
+    return _sessionCount;
   }
 
   // DateTime _lastInference unused (kept for compatibility)
@@ -60,6 +67,12 @@ class AppState extends ChangeNotifier {
     // Insert immediately so UI lists update. We'll compute distance async
     // (if missing) and notify the detection stream once we have distance info.
     hazardLog.insert(0, h);
+    // Update session counter if this hazard belongs to the current session.
+    try {
+      if (_sessionStart == null || h.timestamp.isAfter(_sessionStart!) || h.timestamp.isAtSameMomentAs(_sessionStart!)) {
+        _sessionCount++;
+      }
+    } catch (_) {}
     notifyListeners();
 
     // If hazard already has distance info (e.g., from MQTT or caller), notify now.
